@@ -4,26 +4,31 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="manifest.webmanifest">
 <title>SyncTest</title>
 <style>
   :root { color-scheme: light dark; }
   body { font: 17px/1.4 -apple-system, sans-serif; max-width: 34em; margin: auto; padding: 16px; }
   input, button { font: inherit; padding: 10px; margin: 4px 0; box-sizing: border-box; }
   input { width: 100%; }
+  li { padding: 10px 0; border-bottom: 1px solid #888; }
+  ul { list-style: none; padding: 0; }
   pre { white-space: pre-wrap; border: 1px solid #888; padding: 10px; }
 </style>
-<script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@3.28.1/lib/msal-browser.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js"></script>
+<script crossorigin="anonymous" src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@3.28.1/lib/msal-browser.min.js"></script>
+<script crossorigin="anonymous" src="https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js"></script>
 </head>
 <body>
 <h1>SyncTest</h1>
-<button id="signin">Sign in</button>
-<button id="load">Load records</button>
-<pre id="records">No records loaded.</pre>
+<button id="sync">Sync now</button>
+<div id="status"></div>
+<input id="search" type="search" placeholder="Search">
+<ul id="list"></ul>
 <input id="member" placeholder="Member, e.g. notes">
 <input id="recid" placeholder="Record id (leave blank for new)">
 <input id="text" placeholder="Text">
-<button id="send">Send change</button>
+<button id="save">Save on this device</button>
+<button id="clear">New record</button>
 <pre id="log"></pre>
 <script>
 const CLIENT_ID = "48af97ef-2294-436d-8941-655db4fcadcb";
@@ -32,80 +37,117 @@ const SCOPES = ["Files.ReadWrite.AppFolder"];
 const $ = id => document.getElementById(id);
 const log = s => $("log").textContent += s + "\n";
 
-const app = new msal.PublicClientApplication({
-  auth: {
-    clientId: CLIENT_ID,
-    authority: "https://login.microsoftonline.com/consumers",
-    redirectUri: location.origin + location.pathname
-  },
-  cache: { cacheLocation: "localStorage" }
-});
+// Everything kept on this device: last snapshot, plus changes not yet confirmed
+let db = JSON.parse(localStorage.getItem("db") || '{"records":[],"queue":[]}');
+const persist = () => localStorage.setItem("db", JSON.stringify(db));
+const key = r => r.member + "|" + r.id;
 
-const ready = app.initialize()
-  .then(() => app.handleRedirectPromise())
-  .then(result => {
-    const account = result?.account ?? app.getAllAccounts()[0];
-    if (account) { app.setActiveAccount(account); log("Signed in as " + account.username); }
-  });
+function render() {
+  const all = new Map(db.records.map(r => [key(r), r]));
+  db.queue.forEach(q => all.set(key(q), q));
+  const find = $("search").value.toLowerCase();
+  $("list").replaceChildren(...[...all.values()]
+    .filter(r => `${r.member} ${r.text}`.toLowerCase().includes(find))
+    .map(r => {
+      const li = document.createElement("li");
+      const state = !("sentAt" in r) ? "" : r.sentAt ? " (sent, waiting for desktop)" : " (not sent)";
+      li.textContent = `${r.member} ${r.id}: ${r.text}${state}`;
+      li.onclick = () => { $("member").value = r.member; $("recid").value = r.id; $("text").value = r.text; };
+      return li;
+    }));
+  $("status").textContent = (navigator.onLine ? "Online" : "Offline") +
+    ". Changes not sent: " + db.queue.filter(q => !q.sentAt).length;
+}
+
+let app, ready;
+function auth() {
+  if (!ready) {
+    app = new msal.PublicClientApplication({
+      auth: { clientId: CLIENT_ID, authority: "https://login.microsoftonline.com/consumers",
+              redirectUri: location.origin + location.pathname },
+      cache: { cacheLocation: "localStorage" }
+    });
+    ready = app.initialize().then(() => app.handleRedirectPromise()).then(result => {
+      const account = result?.account ?? app.getAllAccounts()[0];
+      if (account) app.setActiveAccount(account);
+    });
+  }
+  return ready;
+}
 
 async function token() {
-  await ready;
+  await auth();
   try { return (await app.acquireTokenSilent({ scopes: SCOPES })).accessToken; }
   catch (e) {
     await app.acquireTokenRedirect({ scopes: SCOPES });
-    throw new Error("Going to Microsoft sign-in");
+    throw new Error("Going to Microsoft sign-in. Tap Sync now when you return.");
   }
 }
 
-// Returns the file's bytes, or null if it does not exist
-async function download(name) {
-  const res = await fetch(`${ROOT}:/${name}`,
-    { headers: { Authorization: "Bearer " + await token() }, cache: "no-store" });
+async function graph(path, options = {}) {
+  const res = await fetch(ROOT + path, { ...options, cache: "no-store",
+    headers: { ...options.headers, Authorization: "Bearer " + await token() } });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(res.status + " " + await res.text());
-  const url = (await res.json())["@microsoft.graph.downloadUrl"];
-  const file = await fetch(url, { cache: "no-store" });
-  if (!file.ok) throw new Error("Download failed: " + file.status);
-  return new Uint8Array(await file.arrayBuffer());
+  return res.json();
 }
 
-function deviceName() {
-  let name = localStorage.getItem("device");
-  if (!name) {
-    name = "web" + Math.random().toString(36).slice(2, 7);
-    localStorage.setItem("device", name);
+async function sync() {
+  const file = `changes-${localStorage.getItem("device")}.txt`;
+  const waiting = await graph(":/" + file);            // null once the desktop has pulled it
+  if (db.queue.some(q => !q.sentAt)) {
+    const send = db.queue.filter(q => waiting || !q.sentAt);
+    const item = await graph(`:/${file}:/content`, { method: "PUT",
+      headers: { "Content-Type": "text/plain" },
+      body: send.map(q => `${q.member}|${q.id}|${q.text}`).join("\n") + "\n" });
+    send.forEach(q => q.sentAt = item.lastModifiedDateTime);
+    persist();
   }
-  return name;
+  const snap = await graph(":/snapshot.zip");
+  if (!snap) return log("No snapshot.zip. Publish from the desktop first.");
+  const res = await fetch(snap["@microsoft.graph.downloadUrl"], { cache: "no-store" });
+  if (!res.ok) throw new Error("Download failed: " + res.status);
+  const zip = fflate.unzipSync(new Uint8Array(await res.arrayBuffer()));
+  db.records = Object.entries(zip).flatMap(([member, bytes]) =>
+    fflate.strFromU8(bytes).split(/\r?\n/).filter(l => l.includes("|")).map(l => {
+      const i = l.indexOf("|");
+      return { member, id: l.slice(0, i).trim(), text: l.slice(i + 1) };
+    }));
+  // Drop sent changes once the desktop has pulled them AND published again
+  const stillWaiting = await graph(":/" + file);
+  if (!stillWaiting) db.queue = db.queue.filter(q =>
+    !q.sentAt || Date.parse(snap.lastModifiedDateTime) <= Date.parse(q.sentAt));
+  persist();
+  log("Synced " + new Date().toLocaleTimeString());
 }
 
-const run = fn => async () => { try { await fn(); } catch (e) { log(e.message); } };
+$("sync").onclick = async () => {
+  if (!navigator.onLine) return log("Offline. Changes are kept on this device.");
+  $("sync").disabled = $("save").disabled = true;
+  try { await sync(); } catch (e) { log(e.message); }
+  $("sync").disabled = $("save").disabled = false;
+  render();
+};
 
-$("signin").onclick = run(async () => { await token(); log("Sign-in is working."); });
+$("save").onclick = () => {
+  const r = { member: $("member").value.trim(), id: $("recid").value.trim() || "w" + Date.now(),
+              text: $("text").value.trim(), sentAt: null };
+  if (!r.member || !r.text || key(r).split("|").length !== 2 || r.id.startsWith("!"))
+    return log("Enter a member and text (no | in member or id, and id can't start with !).");
+  db.queue = db.queue.filter(q => key(q) !== key(r)).concat(r);
+  persist(); render(); log("Saved on this device.");
+};
 
-$("load").onclick = run(async () => {
-  const zip = await download("snapshot.zip");
-  if (!zip) return log("No snapshot.zip. Publish from the desktop first.");
-  $("records").textContent = Object.entries(fflate.unzipSync(zip))
-    .map(([name, bytes]) => `[${name}]\n${fflate.strFromU8(bytes)}`).join("\n");
-  log("Loaded.");
-});
+$("clear").onclick = () => { $("recid").value = $("text").value = ""; };
+$("search").oninput = render;
+addEventListener("online", render);
+addEventListener("offline", render);
 
-$("send").onclick = run(async () => {
-  const member = $("member").value.trim();
-  const text = $("text").value.trim();
-  const id = $("recid").value.trim() || "w" + Date.now();
-  if (!member || !text || (member + id).includes("|")) return log("Enter a member and text (no | in member or id).");
-  const file = `changes-${deviceName()}.txt`;
-  const old = await download(file);   // keep changes the desktop hasn't pulled yet
-  const before = old ? fflate.strFromU8(old).trimEnd() + "\n" : "";
-  const res = await fetch(`${ROOT}:/${file}:/content`, {
-    method: "PUT",
-    headers: { Authorization: "Bearer " + await token(), "Content-Type": "text/plain" },
-    body: before + `${member}|${id}|${text}\n`
-  });
-  if (!res.ok) throw new Error(res.status + " " + await res.text());
-  log("Sent to " + file);
-});
+if (!localStorage.getItem("device"))
+  localStorage.setItem("device", "web" + Math.random().toString(36).slice(2, 7));
+render();
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+if (navigator.onLine) auth().catch(e => log(e.message));  // finishes a returning sign-in
 </script>
 </body>
 </html>

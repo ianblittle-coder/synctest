@@ -20,6 +20,14 @@
 </head>
 <body>
 <h1>SyncTest</h1>
+<form id="lock">
+<input name="username" autocomplete="username" value="synctest-data" readonly>
+<input id="pass" type="password" autocomplete="current-password" placeholder="Passphrase (12+ characters)">
+<input id="pass2" type="password" autocomplete="new-password" placeholder="Repeat passphrase (first time only)">
+<button>Unlock</button>
+</form>
+<button id="reset">Erase this device's copy</button>
+<div id="main" hidden>
 <button id="sync">Sync now</button>
 <div id="status"></div>
 <input id="search" type="search" placeholder="Search">
@@ -29,6 +37,7 @@
 <input id="text" placeholder="Text">
 <button id="save">Save on this device</button>
 <button id="clear">New record</button>
+</div>
 <pre id="log"></pre>
 <script>
 const CLIENT_ID = "48af97ef-2294-436d-8941-655db4fcadcb";
@@ -38,8 +47,38 @@ const $ = id => document.getElementById(id);
 const log = s => $("log").textContent += s + "\n";
 
 // Everything kept on this device: last snapshot, plus changes not yet confirmed
-let db = JSON.parse(localStorage.getItem("db") || '{"records":[],"queue":[]}');
-const persist = () => localStorage.setItem("db", JSON.stringify(db));
+let db = { records: [], queue: [] };
+
+// File layout: "STE1" | salt(16) | iv(12) | ciphertext+tag. The name is authenticated too.
+const enc = new TextEncoder(), dec = new TextDecoder(), keys = new Map();
+let pass, mySalt;
+async function keyFor(salt) {
+  const id = salt.join();
+  if (!keys.has(id)) {
+    const base = await crypto.subtle.importKey("raw", enc.encode(pass), "PBKDF2", false, ["deriveKey"]);
+    keys.set(id, await crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 600000 },
+      base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]));
+  }
+  return keys.get(id);
+}
+async function seal(name, plain) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: enc.encode(name) },
+    await keyFor(mySalt), plain);
+  return new Uint8Array([...enc.encode("STE1"), ...mySalt, ...iv, ...new Uint8Array(data)]);
+}
+async function unseal(name, file) {
+  if (dec.decode(file.slice(0, 4)) !== "STE1") throw new Error(name + " is not encrypted.");
+  try {
+    return new Uint8Array(await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: file.slice(20, 32), additionalData: enc.encode(name) },
+      await keyFor(file.slice(4, 20)), file.slice(32)));
+  } catch (e) { throw new Error("Cannot decrypt. Check the passphrase matches the desktop."); }
+}
+async function persist() {
+  const sealed = await seal("local", enc.encode(JSON.stringify(db)));
+  localStorage.setItem("vault", btoa(Array.from(sealed, b => String.fromCharCode(b)).join("")));
+}
 const key = r => r.member + "|" + r.id;
 
 function render() {
@@ -65,7 +104,7 @@ function auth() {
     app = new msal.PublicClientApplication({
       auth: { clientId: CLIENT_ID, authority: "https://login.microsoftonline.com/consumers",
               redirectUri: location.origin + location.pathname },
-      cache: { cacheLocation: "localStorage" }
+      cache: { cacheLocation: "sessionStorage" }
     });
     ready = app.initialize().then(() => app.handleRedirectPromise()).then(result => {
       const account = result?.account ?? app.getAllAccounts()[0];
@@ -93,21 +132,21 @@ async function graph(path, options = {}) {
 }
 
 async function sync() {
-  const file = `changes-${localStorage.getItem("device")}.txt`;
+  const file = `changes-${localStorage.getItem("device")}.enc`;
+  const snap = await graph(":/snapshot.enc");
+  if (!snap) return log("No snapshot.enc. Publish from the desktop first.");
+  const res = await fetch(snap["@microsoft.graph.downloadUrl"], { cache: "no-store" });
+  if (!res.ok) throw new Error("Download failed: " + res.status);
+  const zip = fflate.unzipSync(await unseal("snapshot.enc", new Uint8Array(await res.arrayBuffer())));
   const waiting = await graph(":/" + file);            // null once the desktop has pulled it
   if (db.queue.some(q => !q.sentAt)) {
     const send = db.queue.filter(q => waiting || !q.sentAt);
     const item = await graph(`:/${file}:/content`, { method: "PUT",
-      headers: { "Content-Type": "text/plain" },
-      body: send.map(q => `${q.member}|${q.id}|${q.text}`).join("\n") + "\n" });
+      headers: { "Content-Type": "application/octet-stream" },
+      body: await seal(file, enc.encode(send.map(q => `${q.member}|${q.id}|${q.text}`).join("\n") + "\n")) });
     send.forEach(q => q.sentAt = item.lastModifiedDateTime);
-    persist();
+    await persist();
   }
-  const snap = await graph(":/snapshot.zip");
-  if (!snap) return log("No snapshot.zip. Publish from the desktop first.");
-  const res = await fetch(snap["@microsoft.graph.downloadUrl"], { cache: "no-store" });
-  if (!res.ok) throw new Error("Download failed: " + res.status);
-  const zip = fflate.unzipSync(new Uint8Array(await res.arrayBuffer()));
   db.records = Object.entries(zip).flatMap(([member, bytes]) =>
     fflate.strFromU8(bytes).split(/\r?\n/).filter(l => l.includes("|")).map(l => {
       const i = l.indexOf("|");
@@ -117,7 +156,7 @@ async function sync() {
   const stillWaiting = await graph(":/" + file);
   if (!stillWaiting) db.queue = db.queue.filter(q =>
     !q.sentAt || Date.parse(snap.lastModifiedDateTime) <= Date.parse(q.sentAt));
-  persist();
+  await persist();
   log("Synced " + new Date().toLocaleTimeString());
 }
 
@@ -129,14 +168,45 @@ $("sync").onclick = async () => {
   render();
 };
 
-$("save").onclick = () => {
+$("save").onclick = async () => {
   const r = { member: $("member").value.trim(), id: $("recid").value.trim() || "w" + Date.now(),
               text: $("text").value.trim(), sentAt: null };
   if (!r.member || !r.text || key(r).split("|").length !== 2 || r.id.startsWith("!"))
     return log("Enter a member and text (no | in member or id, and id can't start with !).");
   db.queue = db.queue.filter(q => key(q) !== key(r)).concat(r);
-  persist(); render(); log("Saved on this device.");
+  await persist(); render(); log("Saved on this device.");
 };
+
+$("pass2").hidden = !!localStorage.getItem("vault");
+$("lock").onsubmit = async e => {
+  e.preventDefault();
+  pass = $("pass").value;
+  const saved = localStorage.getItem("vault");
+  if (pass.length < 12 || (!saved && pass !== $("pass2").value))
+    return log("Use 12+ characters, and repeat it exactly the first time.");
+  try {
+    if (saved) {
+      const bytes = Uint8Array.from(atob(saved), c => c.charCodeAt(0));
+      mySalt = bytes.slice(4, 20);
+      db = JSON.parse(dec.decode(await unseal("local", bytes)));
+    } else {
+      mySalt = crypto.getRandomValues(new Uint8Array(16));
+      db = JSON.parse(localStorage.getItem("db") || '{"records":[],"queue":[]}');
+      await persist();
+    }
+    localStorage.removeItem("db");   // remove the old unencrypted copy
+    $("lock").reset(); $("lock").hidden = true; $("main").hidden = false;
+    render();
+  } catch (err) { log(err.message); }
+};
+$("reset").onclick = () => {
+  if (!confirm("Erase local records, including changes not yet sent?")) return;
+  localStorage.removeItem("vault"); localStorage.removeItem("db");
+  location.reload();
+};
+
+// Remove sign-in tokens that earlier versions left on the device
+Object.keys(localStorage).filter(k => /msal|login\.windows/.test(k)).forEach(k => localStorage.removeItem(k));
 
 $("clear").onclick = () => { $("recid").value = $("text").value = ""; };
 $("search").oninput = render;
@@ -145,7 +215,6 @@ addEventListener("offline", render);
 
 if (!localStorage.getItem("device"))
   localStorage.setItem("device", "web" + Math.random().toString(36).slice(2, 7));
-render();
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
 if (navigator.onLine) auth().catch(e => log(e.message));  // finishes a returning sign-in
 </script>

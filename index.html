@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>SyncTest</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 17px/1.4 -apple-system, sans-serif; max-width: 34em; margin: auto; padding: 16px; }
+  input, button { font: inherit; padding: 10px; margin: 4px 0; box-sizing: border-box; }
+  input { width: 100%; }
+  pre { white-space: pre-wrap; border: 1px solid #888; padding: 10px; }
+</style>
+<script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@3.28.1/lib/msal-browser.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js"></script>
+</head>
+<body>
+<h1>SyncTest</h1>
+<button id="signin">Sign in</button>
+<button id="load">Load records</button>
+<pre id="records">No records loaded.</pre>
+<input id="member" placeholder="Member, e.g. notes">
+<input id="recid" placeholder="Record id (leave blank for new)">
+<input id="text" placeholder="Text">
+<button id="send">Send change</button>
+<pre id="log"></pre>
+<script>
+const CLIENT_ID = "48af97ef-2294-436d-8941-655db4fcadcb";
+const ROOT = "https://graph.microsoft.com/v1.0/me/drive/special/approot";
+const SCOPES = ["Files.ReadWrite.AppFolder"];
+const $ = id => document.getElementById(id);
+const log = s => $("log").textContent += s + "\n";
+
+const app = new msal.PublicClientApplication({
+  auth: {
+    clientId: CLIENT_ID,
+    authority: "https://login.microsoftonline.com/consumers",
+    redirectUri: location.origin + location.pathname
+  },
+  cache: { cacheLocation: "localStorage" }
+});
+
+const ready = app.initialize()
+  .then(() => app.handleRedirectPromise())
+  .then(result => {
+    const account = result?.account ?? app.getAllAccounts()[0];
+    if (account) { app.setActiveAccount(account); log("Signed in as " + account.username); }
+  });
+
+async function token() {
+  await ready;
+  try { return (await app.acquireTokenSilent({ scopes: SCOPES })).accessToken; }
+  catch (e) {
+    await app.acquireTokenRedirect({ scopes: SCOPES });
+    throw new Error("Going to Microsoft sign-in");
+  }
+}
+
+// Returns the file's bytes, or null if it does not exist
+async function download(name) {
+  const res = await fetch(`${ROOT}:/${name}`,
+    { headers: { Authorization: "Bearer " + await token() }, cache: "no-store" });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(res.status + " " + await res.text());
+  const url = (await res.json())["@microsoft.graph.downloadUrl"];
+  const file = await fetch(url, { cache: "no-store" });
+  if (!file.ok) throw new Error("Download failed: " + file.status);
+  return new Uint8Array(await file.arrayBuffer());
+}
+
+function deviceName() {
+  let name = localStorage.getItem("device");
+  if (!name) {
+    name = "web" + Math.random().toString(36).slice(2, 7);
+    localStorage.setItem("device", name);
+  }
+  return name;
+}
+
+const run = fn => async () => { try { await fn(); } catch (e) { log(e.message); } };
+
+$("signin").onclick = run(async () => { await token(); log("Sign-in is working."); });
+
+$("load").onclick = run(async () => {
+  const zip = await download("snapshot.zip");
+  if (!zip) return log("No snapshot.zip. Publish from the desktop first.");
+  $("records").textContent = Object.entries(fflate.unzipSync(zip))
+    .map(([name, bytes]) => `[${name}]\n${fflate.strFromU8(bytes)}`).join("\n");
+  log("Loaded.");
+});
+
+$("send").onclick = run(async () => {
+  const member = $("member").value.trim();
+  const text = $("text").value.trim();
+  const id = $("recid").value.trim() || "w" + Date.now();
+  if (!member || !text || (member + id).includes("|")) return log("Enter a member and text (no | in member or id).");
+  const file = `changes-${deviceName()}.txt`;
+  const old = await download(file);   // keep changes the desktop hasn't pulled yet
+  const before = old ? fflate.strFromU8(old).trimEnd() + "\n" : "";
+  const res = await fetch(`${ROOT}:/${file}:/content`, {
+    method: "PUT",
+    headers: { Authorization: "Bearer " + await token(), "Content-Type": "text/plain" },
+    body: before + `${member}|${id}|${text}\n`
+  });
+  if (!res.ok) throw new Error(res.status + " " + await res.text());
+  log("Sent to " + file);
+});
+</script>
+</body>
+</html>
